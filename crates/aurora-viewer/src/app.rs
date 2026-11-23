@@ -3439,6 +3439,7 @@ impl App {
     /// Director's playback or the full-frame photo view.
     fn windows_drawn(&self) -> bool {
         !(self.interface.ui_off || self.director_playing() || self.photo_full_frame())
+    }
 
     #[cfg(target_os = "linux")]
     fn poll_vale_bridge(&mut self) {
