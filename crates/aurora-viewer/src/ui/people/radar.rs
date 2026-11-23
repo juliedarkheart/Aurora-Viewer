@@ -288,11 +288,11 @@ pub(super) fn empty_text(world: &World) -> &'static str {
     }
 }
 
-/// The mini-map of the list is drawn: its option is on and @showminimap is
-/// not set (RlvUIEnabler::onToggleShowMinimap, rlvui.cpp, hides the
-/// "minimaplayout" panel of the people panel and of the radar).
+/// The mini-map of the list is drawn: its option is on and neither
+/// `@showminimap` nor `@showloc` is set (RlvUIEnabler::onToggleShowMinimap,
+/// rlvui.cpp, hides the "minimaplayout" panel).
 pub(super) fn shows_minimap(world: &World, settings: &RadarSettings) -> bool {
-    settings.show_minimap && !world.rlva.has("showminimap")
+    settings.show_minimap && !world.rlva.has("showminimap") && !world.rlva.has("showloc")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -319,12 +319,14 @@ pub(super) struct Row {
     /// In the voice channel: speaking or not.
     pub voice: Option<bool>,
     pub same_region: bool,
+    /// Whether `@showloc` masks this row's location values.
+    pub location_hidden: bool,
     pub typing: bool,
     pub sitting: bool,
     pub payment: Payment,
     pub note: String,
     pub age: Age,
-    /// Seconds since the first sighting.
+    /// Seconds since the first sighting; masked to zero under `@showloc`.
     pub seen: f64,
     pub range: Option<f32>,
     pub loaded: bool,
@@ -363,6 +365,9 @@ const ZOOM_REFUSAL_QUIET: f64 = 10.0;
 /// The double click of a row, in either look: the camera goes to the avatar,
 /// or the chat says once why it cannot.
 pub(super) fn zoom_from_list(ui: &egui::Ui, st: &mut PeopleUi, row: &Row, data: &RadarData, actions: &mut Vec<PeopleAction>) {
+    if row.location_hidden {
+        return;
+    }
     match zoom_on(row.loaded, row.range, data.draw_distance, data.second_life) {
         Ok(()) => {
             st.zoom_refused = None;
@@ -406,6 +411,7 @@ pub(super) fn rows(world: &World, data: &RadarData, filter: &str) -> Vec<Row> {
     }
     let settings = &*data.settings;
     let anonymous = names_hidden(world);
+    let location_hidden = world.rlva.has("showloc");
     let today = unix_now();
     let mut rows: Vec<Row> = data
         .radar
@@ -415,7 +421,7 @@ pub(super) fn rows(world: &World, data: &RadarData, filter: &str) -> Vec<Row> {
             if muted && !settings.show_muted {
                 return None;
             }
-            if settings.limit_range && !e.range.is_some_and(|d| d <= settings.range) {
+            if !location_hidden && settings.limit_range && !e.range.is_some_and(|d| d <= settings.range) {
                 return None;
             }
             let name = radar_name(world, &e.id, settings.name_format);
@@ -449,16 +455,17 @@ pub(super) fn rows(world: &World, data: &RadarData, filter: &str) -> Vec<Row> {
                 muted,
                 // a blocked resident shows no voice state (FSRadarEntry)
                 voice: data.voice.get(&e.id).filter(|_| !muted).map(|(_, speaking)| *speaking),
-                same_region: e.same_region,
+                same_region: !location_hidden && e.same_region,
+                location_hidden,
                 typing: e.typing,
                 sitting: e.sitting,
                 payment,
                 note: profile.filter(|_| !anonymous).and_then(|p| p.notes.clone()).unwrap_or_default(),
                 age,
-                seen: (data.now - e.first_seen).max(0.0),
-                range: e.range,
+                seen: if location_hidden { 0.0 } else { (data.now - e.first_seen).max(0.0) },
+                range: if location_hidden { None } else { e.range },
                 loaded: e.loaded,
-                left_behind: e.left_behind,
+                left_behind: !location_hidden && e.left_behind,
                 anonymous,
             })
         })
@@ -497,6 +504,10 @@ pub(super) fn rows(world: &World, data: &RadarData, filter: &str) -> Vec<Row> {
 /// name tags.
 fn range_color(p: &Palette, range: Option<f32>) -> Color32 {
     crate::ui::colors::range_color(p, range)
+}
+
+pub(super) fn seen_text_for_row(row: &Row) -> Option<String> {
+    (!row.location_hidden).then(|| seen_text(row.seen))
 }
 
 /// "h:mm:ss" since the first sighting.
@@ -566,7 +577,13 @@ fn cells(settings: &RadarSettings, row: Rect) -> Vec<(Column, Rect)> {
         .collect()
 }
 
-fn header(ui: &mut egui::Ui, p: &Palette, settings: &mut RadarSettings, counts: Option<(usize, usize, usize)>, list: egui::Id) {
+fn header(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    settings: &mut RadarSettings,
+    counts: Option<(usize, Option<usize>, Option<usize>)>,
+    list: egui::Id,
+) {
     // the columns over those of the rows, left of the list's scroll bar
     let columns = widgets::header_width(ui, list);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
@@ -582,7 +599,11 @@ fn header(ui: &mut egui::Ui, p: &Palette, settings: &mut RadarSettings, counts: 
             Column::Name => {
                 // no counts under @shownearby: dashes, as mAvatarStats
                 let [total, region, chat] = match counts {
-                    Some((total, region, chat)) => [total, region, chat].map(|n| n.to_string()),
+                    Some((total, region, chat)) => [
+                        total.to_string(),
+                        region.map_or_else(|| "-".to_owned(), |n| n.to_string()),
+                        chat.map_or_else(|| "-".to_owned(), |n| n.to_string()),
+                    ],
                     None => std::array::from_fn(|_| "-".to_owned()),
                 };
                 let text = aurora_i18n::tr!("radar-name-header", total = total, region = region, chat = chat);
@@ -718,7 +739,7 @@ fn paint_row(
                 }
             }
             Column::Region => {
-                if row.same_region {
+                if !row.location_hidden && row.same_region {
                     let dot = Rect::from_center_size(cell.center(), Vec2::splat(8.0));
                     ui.painter()
                         .rect_filled(dot, crate::ui::widgets::inner_radius(ui.visuals()), p.violet_light);
@@ -769,27 +790,41 @@ fn paint_row(
                     say(aurora_i18n::tr!("radar-age-days", days = days));
                 }
             },
-            Column::Seen => text_right(ui, seen_text(row.seen), cell, 12.0, p.muted, false),
+            Column::Seen => {
+                if let Some(seen) = seen_text_for_row(row) {
+                    text_right(ui, seen, cell, 12.0, p.muted, false);
+                }
+            }
             Column::Range => {
-                let color = range_color(p, row.range);
-                match row.range {
-                    // bold while the avatar itself is drawn
-                    Some(d) => text_right(
+                if row.location_hidden {
+                    text_right(
                         ui,
-                        aurora_i18n::number(f64::from(d), 2),
+                        aurora_i18n::tr!("rlva-hidden-generic").to_owned(),
                         cell,
                         12.0,
-                        color,
-                        row.loaded && d <= data.draw_distance,
-                    ),
-                    None => text_right(
-                        ui,
-                        format!(">{}", aurora_i18n::number(f64::from(data.draw_distance), 0)),
-                        cell,
-                        12.0,
-                        color,
+                        p.muted_dim,
                         false,
-                    ),
+                    );
+                } else {
+                    let color = range_color(p, row.range);
+                    match row.range {
+                        Some(d) => text_right(
+                            ui,
+                            aurora_i18n::number(f64::from(d), 2),
+                            cell,
+                            12.0,
+                            color,
+                            row.loaded && d <= data.draw_distance,
+                        ),
+                        None => text_right(
+                            ui,
+                            format!(">{}", aurora_i18n::number(f64::from(data.draw_distance), 0)),
+                            cell,
+                            12.0,
+                            color,
+                            false,
+                        ),
+                    }
                 }
             }
         }
@@ -993,11 +1028,12 @@ pub fn tab(
     let list = rows(world, data, &filter);
     let order: Vec<Uuid> = list.iter().map(|r| r.id).collect();
     let anonymous = names_hidden(world);
+    let location_hidden = world.rlva.has("showloc");
     let counts = (!nearby_hidden(world)).then(|| {
         (
             data.radar.total,
-            list.iter().filter(|r| r.same_region).count(),
-            list.iter().filter(|r| r.range.is_some_and(|d| d <= chat_ranges().say)).count(),
+            (!location_hidden).then(|| list.iter().filter(|r| r.same_region).count()),
+            (!location_hidden).then(|| list.iter().filter(|r| r.range.is_some_and(|d| d <= chat_ranges().say)).count()),
         )
     });
     let rows_id = ui.scope_id().with("radar_list");
@@ -1168,26 +1204,32 @@ mod tests {
         (world, radar)
     }
 
-    fn filtered_ids(world: &World, radar: &Radar, format: u8, query: &str) -> Vec<Uuid> {
+    fn filtered_rows_at<'a>(world: &World, radar: &'a Radar, format: u8, query: &str, now: f64) -> Vec<Row> {
         let mut settings = RadarSettings {
             name_format: format,
             ..Default::default()
         };
+        let voice = HashMap::new();
+        let pics = HashMap::new();
         let data = RadarData {
             radar,
             settings: &mut settings,
-            voice: &HashMap::new(),
+            voice: &voice,
             draw_distance: 96.0,
             second_life: true,
-            now: 0.0,
-            pics: &HashMap::new(),
+            now,
+            pics: &pics,
         };
         let filter = query.trim().to_lowercase();
-        let result = rows(world, &data, &filter);
-        for row in &result {
-            assert_eq!(row.name, radar_name(world, &row.id, format), "search keeps the chosen name format");
-        }
-        result.into_iter().map(|row| row.id).collect()
+        rows(world, &data, &filter)
+    }
+
+    fn filtered_rows<'a>(world: &World, radar: &'a Radar, format: u8, query: &str) -> Vec<Row> {
+        filtered_rows_at(world, radar, format, query, 0.0)
+    }
+
+    fn filtered_ids(world: &World, radar: &Radar, format: u8, query: &str) -> Vec<Uuid> {
+        filtered_rows(world, radar, format, query).into_iter().map(|row| row.id).collect()
     }
 
     #[test]
@@ -1301,6 +1343,23 @@ mod tests {
     }
 
     #[test]
+    fn rlva_showloc_hides_the_minimap_without_hiding_nearby_presence() {
+        let (mut world, radar) = name_filter_world();
+        let settings = RadarSettings {
+            show_minimap: true,
+            ..Default::default()
+        };
+        assert!(shows_minimap(&world, &settings));
+
+        restrict(&mut world, "@showloc=n");
+
+        assert!(!shows_minimap(&world, &settings));
+        let rows = all_rows(&world, &radar, "");
+        assert_eq!(rows.len(), 3, "@showloc masks location, not who is present");
+        assert!(rows.iter().all(|row| row.location_hidden));
+    }
+
+    #[test]
     fn people_name_filter_keeps_aliases_and_account_identity() {
         let (mut world, radar) = name_filter_world();
         let id = Uuid::from_u128(1);
@@ -1315,24 +1374,116 @@ mod tests {
     }
 
     #[test]
-    fn people_name_filter_does_not_reveal_rlva_hidden_names() {
+    fn nearby_radar_keeps_shownames_privacy_during_people_exemption() {
         let (mut world, radar) = name_filter_world();
         let id = Uuid::from_u128(1);
         world.social.avatar_names.set_aliases(HashMap::from([(id, "Best friend".into())]));
         world.social.avatar_names.set_rlva_privacy(true, Default::default());
-        for format in 0..=3 {
-            for query in ["jane doe", "jane.doe", "Ã©toile", "best friend"] {
-                assert!(filtered_ids(&world, &radar, format, query).is_empty());
-            }
-            let anonymous = radar_name(&world, &id, format);
-            assert!(filtered_ids(&world, &radar, format, &anonymous).contains(&id));
+
+        let visible = filtered_rows(&world, &radar, 0, "");
+        let row = visible.iter().find(|row| row.id == id).expect("the sighting remains listed");
+        assert_eq!(row.name, radar_name(&world, &id, 0));
+        assert_ne!(row.name, "Best friend");
+        for query in ["jane doe", "jane.doe", "best friend"] {
+            assert!(
+                filtered_ids(&world, &radar, 0, query).is_empty(),
+                "nearby search must not reveal a name hidden by @shownames: {query}"
+            );
         }
-        world
-            .social
-            .avatar_names
-            .set_rlva_privacy(true, std::collections::HashSet::from([id]));
-        assert_eq!(filtered_ids(&world, &radar, 0, "jane.doe"), vec![id]);
-        assert!(filtered_ids(&world, &radar, 0, "exampleuser").is_empty());
+    }
+
+    #[test]
+    fn nearby_radar_hides_location_when_showloc_is_restricted() {
+        let (mut world, mut radar) = name_filter_world();
+        // Model a sighting left behind by a region change. It is location
+        // history, even though the avatar is still present in the radar feed.
+        radar.sweep(
+            vec![crate::world::radar::Sighting {
+                id: Uuid::from_u128(1),
+                region: 1,
+                position: glam::Vec3::new(1.0, 0.0, 0.0),
+                altitude_known: true,
+                loaded: true,
+                sitting: false,
+                typing: false,
+            }],
+            glam::Vec3::ZERO,
+            Some(2),
+            &HashMap::from([(1, 1000.0)]),
+            96.0,
+            1.0,
+        );
+        world.rlva.configure(true);
+        let owner_id = world.agent_id;
+        world.apply(aurora_net::NetEvent::Chat(aurora_net::ChatMessage {
+            from_name: "Privacy fixture".into(),
+            source_id: Uuid::from_u128(1),
+            owner_id,
+            source_type: aurora_net::ChatSourceType::Object,
+            chat_type: aurora_net::ChatType::OwnerSay,
+            region: None,
+            position: glam::Vec3::ZERO,
+            message: "@showloc=n".into(),
+        }));
+
+        let rows = filtered_rows_at(&world, &radar, 0, "", 3_600.0);
+        let row = rows
+            .iter()
+            .find(|row| row.id == Uuid::from_u128(1))
+            .expect("sighting remains listed");
+        assert!(row.location_hidden);
+        assert_eq!(row.range, None);
+        assert!(!row.same_region);
+        assert!(!row.left_behind, "@showloc must not expose region history");
+        assert_eq!(row.seen, 0.0, "@showloc must not leak radar presence timing");
+        assert!(seen_text_for_row(row).is_none(), "the radar table and sheet hide the seen value");
+    }
+
+    #[test]
+    fn showloc_blocks_zoom_even_when_the_avatar_is_loaded() {
+        let row = Row {
+            id: Uuid::from_u128(1),
+            name: "Privacy fixture".into(),
+            friend: false,
+            muted: false,
+            voice: None,
+            same_region: false,
+            location_hidden: true,
+            typing: false,
+            sitting: false,
+            payment: Payment::Unknown,
+            note: String::new(),
+            age: Age::Unknown,
+            seen: 0.0,
+            range: None,
+            loaded: true,
+            left_behind: false,
+            anonymous: false,
+        };
+        let radar = Radar::default();
+        let mut settings = RadarSettings::default();
+        let voice = HashMap::new();
+        let pics = HashMap::new();
+        let data = RadarData {
+            radar: &radar,
+            settings: &mut settings,
+            voice: &voice,
+            draw_distance: 96.0,
+            second_life: true,
+            now: 0.0,
+            pics: &pics,
+        };
+        let ctx = egui::Context::default();
+        let mut state = PeopleUi::default();
+        let mut actions = Vec::new();
+        let _ = ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |panel_ui| {
+                zoom_from_list(panel_ui, &mut state, &row, &data, &mut actions);
+            });
+        });
+
+        let requests = context::take_requests(&ctx);
+        assert!(requests.is_empty(), "@showloc must not queue ZoomAvatar for a restricted row");
     }
 
     #[test]

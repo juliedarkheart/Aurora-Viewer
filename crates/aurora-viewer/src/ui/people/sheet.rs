@@ -6,7 +6,7 @@
 //! friendship at the bottom. "…" holds the rest of the avatar menu
 //! (menu_people_nearby.xml): nothing of Firestorm's menus is lost.
 
-use super::nearby::{Band, distance_text, seen_text};
+use super::nearby::{Band, distance_text};
 use super::radar::{Age, Payment, RadarData, Row};
 use super::{PeopleAction, PeopleUi};
 use crate::theme::Palette;
@@ -133,6 +133,7 @@ pub(super) fn show(
         id,
         scope,
         row,
+        nearby_tab,
         closable,
     );
     egui::ScrollArea::vertical()
@@ -142,7 +143,11 @@ pub(super) fn show(
             ui.spacing_mut().item_spacing.y = 0.0;
             buttons(ui, p, world, st, id, scope, friend.as_ref(), actions);
             if let Some(f) = &friend {
-                let name = world.social.display_name_in(scope, &id);
+                let name = if nearby_tab {
+                    super::radar::radar_name(world, &id, data.settings.name_format)
+                } else {
+                    world.social.display_name_in(scope, &id)
+                };
                 ui.add_space(12.0);
                 granted(ui, p, f, &name, actions);
                 ui.add_space(10.0);
@@ -180,11 +185,16 @@ fn head(
     id: Uuid,
     scope: NameScope,
     row: Option<&Row>,
+    nearby_tab: bool,
     closable: bool,
 ) -> bool {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
     let names = &world.social.avatar_names;
-    let display = world.social.display_name_in(scope, &id);
+    let display = if nearby_tab {
+        super::radar::radar_name(world, &id, data.settings.name_format)
+    } else {
+        world.social.display_name_in(scope, &id)
+    };
     let disc = Rect::from_center_size(Pos2::new(rect.left() + 20.0, rect.center().y), Vec2::splat(40.0));
     widgets::avatar_disc(ui, p, disc, data.pics.get(&id), &display, row.is_some_and(|r| r.muted));
     let status = presence::of_in(world, scope, &id);
@@ -523,11 +533,21 @@ fn nearby(ui: &mut egui::Ui, p: &Palette, data: &RadarData, row: &Row) {
         ui.label(egui::RichText::new(text).size(12.0).color(color));
     };
     let band = Band::of(row.range);
-    let range = match row.range {
-        Some(_) => format!("{} · {}", distance_text(row.range, data.draw_distance), band.title()),
-        None => distance_text(None, data.draw_distance),
+    let range = if row.location_hidden {
+        aurora_i18n::tr!("rlva-hidden-generic").to_owned()
+    } else {
+        match row.range {
+            Some(_) => format!("{} · {}", distance_text(row.range, data.draw_distance), band.title()),
+            None => distance_text(None, data.draw_distance),
+        }
     };
-    let color = if row.range.is_some() { band.color(p) } else { p.muted };
+    let color = if row.location_hidden {
+        p.muted_dim
+    } else if row.range.is_some() {
+        band.color(p)
+    } else {
+        p.muted
+    };
     let w = |ui: &egui::Ui, text: &str| -> f32 {
         ui.painter()
             .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), Color32::PLACEHOLDER)
@@ -538,11 +558,12 @@ fn nearby(ui: &mut egui::Ui, p: &Palette, data: &RadarData, row: &Row) {
     line(ui, p, "map-pin-filled", aurora_i18n::tr!("common-distance"), w(ui, &range), |ui| {
         value(ui, range.clone(), color)
     });
-    let seen = seen_text(row.seen);
-    line(ui, p, "hourglass-filled", aurora_i18n::tr!("radar-col-seen"), w(ui, &seen), |ui| {
-        value(ui, seen.clone(), p.muted)
-    });
-    if row.same_region {
+    if let Some(seen) = super::radar::seen_text_for_row(row) {
+        line(ui, p, "hourglass-filled", aurora_i18n::tr!("radar-col-seen"), w(ui, &seen), |ui| {
+            value(ui, seen.clone(), p.muted)
+        });
+    }
+    if !row.location_hidden && row.same_region {
         let yes = aurora_i18n::text("common-yes").to_lowercase();
         line(ui, p, "location-filled", aurora_i18n::tr!("radar-col-region"), w(ui, &yes), |ui| {
             value(ui, yes.clone(), p.muted)
@@ -608,7 +629,7 @@ fn footer(ui: &mut egui::Ui, p: &Palette, world: &World, id: Uuid, friend: Optio
     ui.spacing_mut().item_spacing.x = 5.0;
     let size = Vec2::new(0.0, BUTTON_H);
     // a friend who lets us see them on the map can be shown there from afar
-    let mappable = world.can_locate_avatar(id) && context::can_show_on_map(world);
+    let mappable = context::can_show_avatar_on_map(world, id);
     if widgets::action_button_if(ui, p, "map", aurora_i18n::tr!("common-map"), ActionKind::Flat, size, mappable).clicked() {
         context::request(ui.ctx(), CtxAction::ShowOnMap(id));
     }

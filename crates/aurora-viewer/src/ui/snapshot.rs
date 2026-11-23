@@ -60,8 +60,8 @@ pub struct SnapshotUi {
     /// sessions, like the destination: Ctrl+` and the reel keep taking
     /// ordinary photos.
     pub pano: bool,
-    /// The destination before the 360° format took the disk (the profile and
-    /// the postcard have no panorama).
+    /// The destination before the 360° format took the disk (the profile,
+    /// postcard and ShareX destinations have no panorama).
     pano_restore: Option<Destination>,
     /// The viewer of the last panorama, and the capture it was made for.
     pano_view: Option<super::panorama::PanoView>,
@@ -78,11 +78,10 @@ impl SnapshotUi {
         }
     }
 
-    /// The 360° format on or off. Turning it on leaves the profile and the
-    /// postcard (they take no panorama) for the disk, and lets the frozen
-    /// photo go (it has no panorama): true when it was held, for the caller
-    /// to release it (`Action::Freeze(false)`). Turning it off gives the
-    /// destination back.
+    /// The 360° format on or off. Turning it on moves Profile, Email and
+    /// ShareX to Disk (they take no panorama), and lets the frozen photo go
+    /// (it has no panorama): true when it was held, for the caller to release
+    /// it (`Action::Freeze(false)`). Turning it off gives the destination back.
     pub fn set_pano(&mut self, on: bool) -> bool {
         if on == self.pano {
             return false;
@@ -91,7 +90,7 @@ impl SnapshotUi {
         let mut released = false;
         if on {
             released = std::mem::take(&mut self.freeze);
-            if matches!(self.destination, Destination::Profile | Destination::Email) {
+            if matches!(self.destination, Destination::Profile | Destination::Email | Destination::ShareX) {
                 self.pano_restore = Some(self.destination);
                 self.destination = Destination::Disk;
             }
@@ -112,6 +111,8 @@ pub enum Destination {
     Profile,
     /// A postcard (LLPanelSnapshotPostcard).
     Email,
+    /// The local archive integration for ShareX.
+    ShareX,
 }
 
 /// The e-mail of a postcard (panel_postcard_message.xml).
@@ -184,6 +185,10 @@ pub struct View<'a> {
     /// Last outcome: (text, is an error).
     pub message: Option<&'a (String, bool)>,
     pub last_saved: Option<&'a Path>,
+    /// The completed ShareX archive link, if this is the ShareX destination.
+    pub sharex_url: Option<&'a str>,
+    /// A ShareX upload failed after the local photo was saved.
+    pub sharex_failed: bool,
     pub gallery: &'a [(PathBuf, Option<egui::TextureHandle>)],
     /// The session's photos, shown instead of the folder's once there is
     /// one (None in the Legacy style).
@@ -463,6 +468,11 @@ impl SnapshotUi {
     fn actions(&mut self, ui: &mut egui::Ui, p: &Palette, view: &View, out: &mut Vec<Action>) {
         ui.add_space(4.0);
         let busy = view.busy.is_some();
+        let take_label = if self.destination == Destination::ShareX {
+            aurora_i18n::tr!("photo-sharex-take")
+        } else {
+            aurora_i18n::tr!("photo-take")
+        };
         ui.horizontal(|ui| match (&view.email, &view.inventory, &view.profile) {
             (Some(mail), _, _) => {
                 let ready = !busy && mail.available;
@@ -515,16 +525,7 @@ impl SnapshotUi {
             (None, None, None) => {
                 let take_w = ui.available_width() - 34.0;
                 ui.add_enabled_ui(!busy, |ui| {
-                    if widgets::action_button(
-                        ui,
-                        p,
-                        "camera-filled",
-                        aurora_i18n::tr!("photo-take"),
-                        ActionKind::Primary,
-                        Vec2::new(take_w, 32.0),
-                    )
-                    .clicked()
-                    {
+                    if widgets::action_button(ui, p, "camera-filled", take_label, ActionKind::Primary, Vec2::new(take_w, 32.0)).clicked() {
                         out.push(Action::Take);
                     }
                     if widgets::action_button(ui, p, "folder-filled", "", ActionKind::Flat, Vec2::new(30.0, 32.0))
@@ -538,13 +539,14 @@ impl SnapshotUi {
         });
         if let Some((fraction, what)) = &view.busy {
             widgets::progress(ui, p, "photo_progress", *fraction, ui.available_width(), what, None);
-        } else if let Some((text, error)) = view.message {
+        }
+        if let Some((text, error)) = view.message {
             // the button on the right, the text cut before it (a long file
             // name never widens the window)
             let line = Vec2::new(ui.available_width(), 26.0);
             ui.allocate_ui_with_layout(line, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let button = match () {
-                    _ if *error => None,
+                    _ if *error && !view.sharex_failed => None,
                     _ if view.item_saved => Some((aurora_i18n::tr!("photo-show-in-inventory"), Action::ShowItem)),
                     _ if view.profile_posted => Some((aurora_i18n::tr!("photo-profile-show"), Action::ShowProfile)),
                     _ => view
@@ -560,6 +562,14 @@ impl SnapshotUi {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate());
                 });
+            });
+        }
+        if let Some(url) = view.sharex_url {
+            ui.horizontal_wrapped(|ui| {
+                ui.hyperlink_to(url, url);
+                if widgets::flat_button(ui, p, aurora_i18n::tr!("photo-sharex-copy")).clicked() {
+                    ui.ctx().copy_text(url.to_owned());
+                }
             });
         }
         gallery(ui, p, view, out);
@@ -728,9 +738,10 @@ impl SnapshotUi {
             Destination::Inventory => 1,
             Destination::Profile => 2,
             Destination::Email => 3,
+            Destination::ShareX => 4,
         };
-        // (a panorama goes to the disk or the inventory: the profile and the
-        // postcard are dimmed, with their reason)
+        // (a panorama goes to the disk or the inventory: profile, postcard
+        // and ShareX are dimmed, with their reason)
         let off = self.pano.then(|| aurora_i18n::tr!("photo-not-in-360"));
         if widgets::segmented_with_disabled(
             ui,
@@ -741,16 +752,21 @@ impl SnapshotUi {
                 (aurora_i18n::tr!("photo-destination-inventory"), true),
                 (aurora_i18n::tr!("photo-destination-profile"), true),
                 (aurora_i18n::tr!("photo-destination-email"), true),
+                (aurora_i18n::tr!("photo-destination-sharex"), true),
             ],
-            &[None, None, off, off],
+            &[None, None, off, off, off],
         ) {
             self.destination = match dest {
                 1 => Destination::Inventory,
                 2 => Destination::Profile,
                 3 => Destination::Email,
+                4 => Destination::ShareX,
                 _ => Destination::Disk,
             };
             out.push(Action::Changed);
+        }
+        if self.destination == Destination::ShareX {
+            ui.add(egui::Label::new(RichText::new(aurora_i18n::tr!("photo-sharex-hint")).color(p.muted)).wrap());
         }
         match (&view.email, &view.inventory, &view.profile) {
             (Some(mail), _, _) => self.postcard_form(ui, p, s, mail),

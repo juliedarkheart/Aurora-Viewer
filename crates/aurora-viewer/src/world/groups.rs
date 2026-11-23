@@ -1073,6 +1073,10 @@ impl World {
         let open = super::attention::Open::Conversation(session);
         self.keyword_alert(im.from_agent_id, &im.from_name, &im.message, false, open);
         self.session_push(session, l, true);
+        #[cfg(target_os = "linux")]
+        if im.dialog == dialog::SESSION_SEND && !im.message.is_empty() {
+            self.queue_vale_im(session, im.from_agent_id, &im.from_name, &im.message, "group");
+        }
         true
     }
 }

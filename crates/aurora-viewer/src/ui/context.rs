@@ -700,9 +700,13 @@ pub fn take_requests(ctx: &egui::Context) -> Vec<CtxAction> {
 }
 
 /// Where an avatar is (render space): its object if loaded, else its
-/// coarse location (the radar's positions).
+/// coarse location (the radar's positions). `@showloc` makes it unavailable.
 pub fn avatar_position(world: &World, id: &Uuid) -> Option<Vec3> {
-    world.avatar_map_position(*id)
+    if world.rlva.has("showloc") {
+        None
+    } else {
+        world.avatar_map_position(*id)
+    }
 }
 
 /// egui temp data: row hovered last frame in the world menu.
@@ -977,6 +981,23 @@ pub fn can_show_on_map(world: &World) -> bool {
 /// powers give it the OBJECT_YOU_OWNER flag: that flag is left out here.
 pub fn owns_rezzed(owner_id: Uuid, agent_id: Uuid) -> bool {
     !agent_id.is_nil() && owner_id == agent_id
+
+/// An avatar's location is available to People actions only while
+/// `@showloc` permits it, and when the shared world-map lookup can locate it.
+pub fn can_travel_to_avatar(world: &World, id: Uuid) -> bool {
+    !world.rlva.has("showloc") && world.can_locate_avatar(id)
+}
+
+/// `@showloc` hides the map target; `@showworldmap` independently blocks
+/// opening the map. Keep both gates for avatar map actions.
+pub fn can_show_avatar_on_map(world: &World, id: Uuid) -> bool {
+    can_travel_to_avatar(world, id) && can_show_on_map(world)
+}
+
+/// A camera target is location data too, even when the avatar object is
+/// loaded and no map lookup is needed.
+pub fn can_zoom_to_avatar(world: &World, id: Uuid) -> bool {
+    !world.rlva.has("showloc") && world.avatar_map_position(id).is_some()
 }
 
 fn avatar_menu_reporting(
@@ -1001,9 +1022,10 @@ fn avatar_menu_reporting(
     }
     let friend = world.social.friends.iter().find(|f| f.id == id).cloned();
     let blocked = world.is_avatar_blocked(&id);
-    let here = avatar_position(world, &id).is_some();
-    let mappable = world.can_locate_avatar(id);
-    let travel = !world.agent.is_sitting() && crate::autopilot::avatar_position(world, id).is_some();
+    let here = can_zoom_to_avatar(world, id);
+    let mappable = can_travel_to_avatar(world, id);
+    let show_on_map = can_show_avatar_on_map(world, id);
+    let travel = !world.rlva.has("showloc") && !world.agent.is_sitting() && crate::autopilot::avatar_position(world, id).is_some();
     let following = world.following_avatar == Some(id);
     let online = friend.as_ref().is_none_or(|f| f.online);
     // A list of people known besides the world names its resident, and its
@@ -1189,7 +1211,7 @@ fn avatar_menu_reporting(
             }
             menu::separator(ui, p);
             zoom(ui);
-            if menu::item_if(ui, p, "map", aurora_i18n::tr!("common-show-on-map-2"), mappable) {
+            if menu::item_if(ui, p, "map", aurora_i18n::tr!("common-show-on-map-2"), show_on_map) {
                 act(CtxAction::ShowOnMap(id));
             }
             // menu_fs_radar.xml's MarkAvatar, before Share
@@ -1273,7 +1295,7 @@ fn avatar_menu_reporting(
             contact_set_submenu(ui, p, world, &[id], aurora_i18n::tr!("common-add-to-contact-set"));
             zoom(ui);
             tp_to(ui);
-            if menu::item_if(ui, p, "map", aurora_i18n::tr!("common-show-on-map-2"), mappable) {
+            if menu::item_if(ui, p, "map", aurora_i18n::tr!("common-show-on-map-2"), show_on_map) {
                 act(CtxAction::ShowOnMap(id));
             }
             offer_tp(ui);
@@ -2127,6 +2149,60 @@ mod tests {
                 assert!(actions.iter().all(|a| matches!(a, CtxAction::PayResident(i) if *i == id)));
             }
         }
+    }
+
+    #[test]
+    fn showloc_blocks_shared_avatar_location_actions_but_keeps_roster_names() {
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let friend = Uuid::from_u128(0x5348_4f57_4c4f_43);
+        world.social.friends.push(crate::world::social::Friend {
+            id: friend,
+            online: true,
+            rights_given: 0,
+            rights_has: crate::world::social::rights::MAP_LOCATION,
+        });
+        world.social.avatar_names.on_legacy(friend, "Friend", "Resident");
+        for event in crate::demo::events() {
+            world.apply(event);
+        }
+        let nearby = world
+            .objects
+            .avatars()
+            .find(|(_, o)| o.full_id != world.agent_id)
+            .map(|(_, o)| o.full_id)
+            .expect("the demo has a nearby avatar");
+
+        assert!(can_travel_to_avatar(&world, friend));
+        assert!(can_show_avatar_on_map(&world, friend));
+        assert!(can_zoom_to_avatar(&world, nearby));
+        assert!(avatar_position(&world, &nearby).is_some());
+
+        world.rlva.configure(true);
+        assert!(world.rlva.receive(&aurora_net::ChatMessage {
+            from_name: "Privacy fixture".into(),
+            source_id: Uuid::from_u128(1),
+            owner_id: world.agent_id,
+            source_type: aurora_net::ChatSourceType::Object,
+            chat_type: aurora_net::ChatType::OwnerSay,
+            region: None,
+            position: Vec3::ZERO,
+            message: "@showloc=n".into(),
+        }));
+        world.refresh_rlva_privacy();
+
+        assert!(!can_travel_to_avatar(&world, friend));
+        assert!(!can_show_avatar_on_map(&world, friend));
+        assert!(!can_zoom_to_avatar(&world, nearby));
+        assert!(avatar_position(&world, &nearby).is_none());
+        assert_eq!(
+            world
+                .social
+                .avatar_names
+                .get_in(NameScope::Roster, &friend)
+                .map(|n| n.display_name.as_str()),
+            Some("Friend Resident"),
+            "@showloc must not remove roster identity or presence"
+        );
     }
 
     #[test]

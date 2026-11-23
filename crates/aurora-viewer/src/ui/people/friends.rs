@@ -797,6 +797,54 @@ mod tests {
     }
 
     #[test]
+    fn rlva_shownames_keeps_friend_names_visible_in_people_floater() {
+        let mut world = crate::world::World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let id = Uuid::from_u128(0x5348_4f57_4e41_4d45);
+        world.social.friends.push(Friend {
+            id,
+            online: true,
+            rights_given: 0,
+            rights_has: 0,
+        });
+        world.social.avatar_names.on_legacy(id, "Friend", "Resident");
+        world.rlva.configure(true);
+        world.apply(aurora_net::NetEvent::Chat(aurora_net::ChatMessage {
+            from_name: "Privacy fixture".into(),
+            source_id: Uuid::from_u128(1),
+            owner_id: world.agent_id,
+            source_type: aurora_net::ChatSourceType::Object,
+            chat_type: aurora_net::ChatType::OwnerSay,
+            region: None,
+            position: glam::Vec3::ZERO,
+            message: "@shownames=n".into(),
+        }));
+        world.refresh_rlva_privacy();
+
+        let theme = crate::theme::Theme::default();
+        let palette = theme.palette();
+        let (mut contacts, mut settings, images, mut actions) = (
+            crate::ui::contacts::ContactsUi::default(),
+            super::super::FriendsSettings::default(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        let context = Ctx {
+            p: &palette,
+            world: &world,
+            contacts: &mut contacts,
+            friends: &mut settings,
+            images: &images,
+            actions: &mut actions,
+            embedded_contacts: false,
+            contact_sheet_on_click: false,
+        };
+        let friends = lines(&context, "", None);
+
+        assert_eq!(friends.len(), 1);
+        assert_eq!(friends[0].name, "Friend");
+    }
+
+    #[test]
     fn inline_controls_fit_the_list_at_transition_widths() {
         let theme = crate::theme::Theme::default();
         let p = theme.palette();

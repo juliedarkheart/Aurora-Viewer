@@ -397,6 +397,7 @@ fn list_part(
     }
     let filter = st.filter.trim().to_lowercase();
     let list = radar::rows(world, data, &filter);
+    let location_hidden = world.rlva.has("showloc");
     // the rules of the radar's table under @shownames (`radar::names_hidden`):
     // no menu, no friendship offer, and none of the row's own shortcuts
     // to the resident behind an anonymous name
@@ -406,15 +407,15 @@ fn list_part(
         p,
         (!radar::nearby_hidden(world)).then(|| {
             [
-                data.radar.total,
-                list.iter().filter(|r| r.range.is_some_and(|d| d <= chat_ranges().say)).count(),
-                list.iter().filter(|r| r.friend).count(),
+                Some(data.radar.total),
+                (!location_hidden).then(|| list.iter().filter(|r| r.range.is_some_and(|d| d <= chat_ranges().say)).count()),
+                Some(list.iter().filter(|r| r.friend).count()),
             ]
         }),
     );
     ui.add_space(if compact { 4.0 } else { 3.0 });
     let order: Vec<Uuid> = list.iter().map(|r| r.id).collect();
-    let by_range = Column::ALL.get(data.settings.sort as usize) == Some(&Column::Range);
+    let by_range = !location_hidden && Column::ALL.get(data.settings.sort as usize) == Some(&Column::Range);
     let now = ui.input(|i| i.time);
     egui::ScrollArea::vertical()
         .id_salt("people-nearby-rows")
@@ -477,7 +478,7 @@ fn list_part(
                     badge_count,
                     shortcuts,
                     compact,
-                    data.settings.shows(Column::Seen),
+                    data.settings.shows(Column::Seen) && !row.location_hidden,
                     !anonymous && row.age != Age::Unknown && data.settings.shows(Column::Age),
                 );
                 let tip = if compact {
@@ -629,21 +630,21 @@ fn choose_sort(data: &mut RadarData, column: Column) {
 
 /// "16 near you Â· 7 within earshot Â· 2 friends": the figures in the ink,
 /// their words in the muted color.
-fn summary(ui: &mut egui::Ui, p: &Palette, counts: Option<[usize; 3]>) {
+fn summary(ui: &mut egui::Ui, p: &Palette, counts: Option<[Option<usize>; 3]>) {
     // a line of text, not of buttons
     ui.spacing_mut().interact_size.y = 16.0;
     ui.horizontal_wrapped(|ui| {
         ui.add_space(2.0);
         ui.spacing_mut().item_spacing.x = 12.0;
         // the words of no avatar and a dash for each figure under @shownearby
-        let [total, chat, friends] = counts.unwrap_or_default();
+        let [total, chat, friends] = counts.unwrap_or([None; 3]);
         for (n, words) in [
-            (total, aurora_i18n::tr!("people-sum-nearby", count = total as i64)),
-            (chat, aurora_i18n::tr!("people-sum-earshot", count = chat as i64)),
-            (friends, aurora_i18n::tr!("people-sum-friends", count = friends as i64)),
+            (total, aurora_i18n::tr!("people-sum-nearby", count = total.unwrap_or(0) as i64)),
+            (chat, aurora_i18n::tr!("people-sum-earshot", count = chat.unwrap_or(0) as i64)),
+            (friends, aurora_i18n::tr!("people-sum-friends", count = friends.unwrap_or(0) as i64)),
         ] {
             let mut job = egui::text::LayoutJob::default();
-            let figure = counts.map_or_else(|| "-".to_owned(), |_| aurora_i18n::integer(n as i64));
+            let figure = n.map_or_else(|| "-".to_owned(), |n| aurora_i18n::integer(n as i64));
             job.append(&figure, 0.0, semibold(ui, 12.0, p.ink));
             job.append(&words, 4.0, egui::TextFormat::simple(FontId::proportional(12.0), p.muted));
             ui.label(job);
@@ -942,24 +943,26 @@ fn paint_rich(
     let left = names_left(rect, false);
     // Quick actions take the place of the range and arrival time.
     let band = Band::of(row.range);
-    if let Some(dist) = end.dist {
-        let color = if row.range.is_some() { band.color(p) } else { p.muted };
-        let galley = ui.painter().layout_job(egui::text::LayoutJob::single_section(
-            distance_text(row.range, data.draw_distance),
-            semibold(ui, 13.0, color),
-        ));
-        let left = dist.right() - galley.size().x;
-        crate::ui::widgets::paint_row_text(ui.painter(), galley, left, dist.center().y, color);
+    if !row.location_hidden {
+        if let Some(dist) = end.dist {
+            let color = if row.range.is_some() { band.color(p) } else { p.muted };
+            let galley = ui.painter().layout_job(egui::text::LayoutJob::single_section(
+                distance_text(row.range, data.draw_distance),
+                semibold(ui, 13.0, color),
+            ));
+            let left = dist.right() - galley.size().x;
+            crate::ui::widgets::paint_row_text(ui.painter(), galley, left, dist.center().y, color);
+        }
+        if let Some(seen) = end.seen {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(seen_text(row.seen), FontId::proportional(11.0), p.muted_dim);
+            let left = seen.right() - galley.size().x;
+            crate::ui::widgets::paint_row_text(ui.painter(), galley, left, seen.center().y, p.muted_dim);
+        }
     }
     if let (Some(age), Some((text, young))) = (end.age, age_text(row, data.settings)) {
         paint_age(ui, p, age, text, young, 12.0);
-    }
-    if let Some(seen) = end.seen {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(seen_text(row.seen), FontId::proportional(11.0), p.muted_dim);
-        let left = seen.right() - galley.size().x;
-        crate::ui::widgets::paint_row_text(ui.painter(), galley, left, seen.center().y, p.muted_dim);
     }
     // Keep the normal name layout underneath the hover controls.
     let width = (end.names_right - left).max(0.0);
@@ -1049,14 +1052,16 @@ fn paint_compact(
     let list = badges(p, data.settings, row);
     let left = names_left(rect, true);
     let band = Band::of(row.range);
-    if let Some(dist) = end.dist {
-        let color = if row.range.is_some() { band.color(p) } else { p.muted };
-        let galley = ui.painter().layout_job(egui::text::LayoutJob::single_section(
-            distance_text(row.range, data.draw_distance),
-            semibold(ui, 11.5, color),
-        ));
-        let left = dist.right() - galley.size().x;
-        crate::ui::widgets::paint_row_text(ui.painter(), galley, left, dist.center().y, color);
+    if !row.location_hidden {
+        if let Some(dist) = end.dist {
+            let color = if row.range.is_some() { band.color(p) } else { p.muted };
+            let galley = ui.painter().layout_job(egui::text::LayoutJob::single_section(
+                distance_text(row.range, data.draw_distance),
+                semibold(ui, 11.5, color),
+            ));
+            let left = dist.right() - galley.size().x;
+            crate::ui::widgets::paint_row_text(ui.painter(), galley, left, dist.center().y, color);
+        }
     }
     if let (Some(age), Some((text, young))) = (end.age, age_text(row, data.settings)) {
         paint_age(ui, p, age, text, young, 11.0);
@@ -1144,6 +1149,119 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nearby_second_line_does_not_expose_names_under_shownames() {
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let id = Uuid::from_u128(1);
+        world.social.avatar_names.on_legacy(id, "Jane", "Doe");
+        world
+            .social
+            .avatar_names
+            .set_aliases(std::collections::HashMap::from([(id, "Best friend".into())]));
+        world.social.avatar_names.set_rlva_privacy(true, Default::default());
+
+        let line = second_line(&world, &id, 0).to_lowercase();
+        assert!(!line.contains("jane"));
+        assert!(!line.contains("doe"));
+        assert!(!line.contains("best friend"));
+    }
+
+    #[test]
+    fn nearby_rows_hide_distance_and_arrival_when_showloc_is_restricted() {
+        let theme = crate::theme::Theme::default();
+        let p = theme.palette();
+        let mut frames = crate::ui::widgets::elide_tests::Frames::new();
+        theme.apply(&frames.ctx, 1.0);
+        let world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let radar = crate::world::radar::Radar::default();
+        let mut settings = super::super::RadarSettings::default();
+        let (voice, pics) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        let data = RadarData {
+            radar: &radar,
+            settings: &mut settings,
+            voice: &voice,
+            draw_distance: 96.0,
+            second_life: true,
+            now: 3_600.0,
+            pics: &pics,
+        };
+
+        for location_hidden in [false, true] {
+            let row = Row {
+                id: Uuid::from_u128(0xF101),
+                name: "Privacy fixture".into(),
+                friend: false,
+                muted: false,
+                voice: None,
+                same_region: !location_hidden,
+                location_hidden,
+                typing: false,
+                sitting: false,
+                payment: Payment::Unknown,
+                note: String::new(),
+                age: radar::Age::Unknown,
+                seen: if location_hidden { 0.0 } else { 125.0 },
+                range: if location_hidden { None } else { Some(4.7) },
+                loaded: false,
+                left_behind: false,
+                anonymous: false,
+            };
+            let distance = distance_text(row.range, data.draw_distance);
+            let arrival = seen_text(row.seen);
+
+            for compact in [false, true] {
+                let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(320.0, if compact { COMPACT_H } else { RICH_H }));
+                let end = right_end(rect, names_left(rect, compact), badges(&p, &row).len(), None, compact);
+                let mut st = PeopleUi::default();
+                let mut actions = Vec::new();
+                let mut draw = |ui: &mut egui::Ui| {
+                    if compact {
+                        paint_compact(
+                            ui,
+                            &p,
+                            &world,
+                            &data,
+                            &mut st,
+                            &row,
+                            rect,
+                            &end,
+                            0,
+                            false,
+                            false,
+                            None,
+                            &mut actions,
+                        );
+                    } else {
+                        paint_rich(ui, &p, &world, &data, &mut st, &row, rect, &end, false, false, None, &mut actions);
+                    }
+                };
+                for _ in 0..3 {
+                    frames.run(Vec::new(), &mut draw);
+                }
+                let shapes = frames.shapes(Vec::new(), &mut draw);
+                let texts: Vec<String> = shapes
+                    .iter()
+                    .filter_map(|shape| match shape {
+                        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    texts.iter().any(|text| text == &distance),
+                    !location_hidden,
+                    "compact={compact}: distance label must follow @showloc"
+                );
+                if !compact {
+                    assert_eq!(
+                        texts.iter().any(|text| text == &arrival),
+                        !location_hidden,
+                        "arrival label must follow @showloc"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_nearby_action_stays_visible_and_details_opens_the_sheet() {
         let theme = crate::theme::Theme::default();
         let p = theme.palette();
@@ -1171,6 +1289,7 @@ mod tests {
                     muted: true,
                     voice: Some(true),
                     same_region: true,
+                    location_hidden: false,
                     typing: true,
                     sitting: true,
                     payment: Payment::Used,
@@ -1388,6 +1507,7 @@ mod tests {
             muted: false,
             friend: false,
             same_region: true,
+            location_hidden: false,
             age: Age::Days(9),
             loaded: true,
             left_behind: false,

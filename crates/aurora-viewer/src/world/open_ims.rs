@@ -455,6 +455,8 @@ mod tests {
         };
         assert!(w.on_session_im(&message));
         assert!(w.social.ims[0].lines.is_empty());
+        #[cfg(target_os = "linux")]
+        assert!(w.take_vale_events().is_empty());
         assert!(
             w.groups.take_commands().is_empty(),
             "no join, accept or history request before mutes"
@@ -469,6 +471,53 @@ mod tests {
         assert!(w.groups.take_commands().is_empty());
         assert!(w.on_session_im(&message));
         assert!(!w.social.has_session(&group));
+        #[cfg(target_os = "linux")]
+        assert!(w.take_vale_events().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vale_bridge_emits_accepted_group_session_im() {
+        let mut w = world();
+        let (group, sender) = (Uuid::from_u128(42), Uuid::from_u128(7));
+        w.on_group_event(NetEvent::Groups(vec![membership(group)]));
+        w.reopen_ims = vec![Conversation::Group(group)];
+        w.restore_open_ims(true);
+        w.mutes.on_server(aurora_net::MuteListSource::UseCache, None);
+        w.on_group_event(NetEvent::SessionInvite(aurora_net::SessionInvite {
+            session: group,
+            from: sender,
+            from_name: "Sender".into(),
+            message: "Welcome".into(),
+            session_name: membership(group).name,
+            offline: false,
+            timestamp: 0,
+        }));
+
+        let message = aurora_net::InstantMessage {
+            from_agent_id: sender,
+            from_name: "Sender".into(),
+            to_agent_id: w.agent_id,
+            dialog: dialog::SESSION_SEND,
+            session_id: group,
+            message: "Hello group".into(),
+            offline: false,
+            from_group: true,
+            binary_bucket: Vec::new(),
+            timestamp: 0,
+        };
+        assert!(w.on_session_im(&message));
+
+        let events = w.take_vale_events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        let group_id = group.to_string();
+        let sender_id = sender.to_string();
+        assert_eq!(event["op"].as_str(), Some("im"));
+        assert_eq!(event["kind"].as_str(), Some("group"));
+        assert_eq!(event["session"].as_str(), Some(group_id.as_str()));
+        assert_eq!(event["from"].as_str(), Some(sender_id.as_str()));
+        assert_eq!(event["message"].as_str(), Some("Hello group"));
     }
 
     #[test]

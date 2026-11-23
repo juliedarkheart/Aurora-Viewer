@@ -2638,7 +2638,7 @@ app-gpu-lost =
     • fermer les autres programmes qui utilisent beaucoup la carte graphique ;
     • au prochain démarrage, choisir les graphismes de secours qu'Aurora proposera.
 cmdline-mod-aurora-does-not-have-an-animation-overrider-ao-yet = Aurora n'a pas encore d'animation overrider (AO).
-cmdline-mod-use-hover-height-in-appearance = Ajustez la hauteur de survol de votre avatar dans Apparence → Hauteur de survol.
+cmdline-zoffset-now = Décalage Z : { $value } m
 ui-context-aurora-recommends-against-opening-this-link-if-it-asks = Aurora vous déconseille d'ouvrir ce lien. S'il vous demande de vous connecter ou de payer, c'est très probablement une arnaque : ne donnez jamais votre mot de passe ni vos informations de paiement.
 demo-auto-blend = Auto : fondu
 demo-auto-mask = Auto : masque
@@ -8195,6 +8195,14 @@ photo-destination-disk = Disque
 photo-destination-inventory = Inventaire
 photo-destination-profile = Profil
 photo-destination-email = E-mail
+photo-destination-sharex = ShareX
+photo-sharex-hint = Une copie locale est d’abord enregistrée, puis envoyée vers votre archive ShareX configurée.
+photo-sharex-take = Prendre et envoyer
+photo-sharex-uploading = Envoi vers ShareX…
+photo-sharex-uploaded = Image envoyée vers ShareX ; lien copié dans le presse-papiers.
+photo-sharex-failed = Échec de l’envoi vers ShareX : { $error }
+photo-sharex-open = Ouvrir l’archive
+photo-sharex-copy = Copier le lien
 photo-section-dof = Profondeur de champ
 photo-section-light = Lumière
 photo-light-time = Moment de la journée, pour la photo

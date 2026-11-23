@@ -722,6 +722,9 @@ pub struct World {
     /// their line, or their leaving.
     nearby_typing: HashSet<Uuid>,
     pub social: social::Social,
+    /// Accepted live direct/group IMs for Aurora's Linux Vale bridge.
+    #[cfg(target_os = "linux")]
+    pub(crate) vale_events: VecDeque<serde_json::Value>,
     /// Contact sets and aliases (LGGContactSets), per account.
     pub contact_sets: contact_sets::ContactSets,
     /// The residents marked with a colour this session (radar and
@@ -1172,6 +1175,8 @@ impl World {
             held_partner: Vec::new(),
             mirror: None,
             social: social::Social::default(),
+            #[cfg(target_os = "linux")]
+            vale_events: VecDeque::new(),
             contact_sets: Default::default(),
             avatar_marks: Default::default(),
             recent: Default::default(),
@@ -2501,6 +2506,8 @@ impl World {
         if self.alerts(line.kind) {
             self.chat_badge += 1;
         }
+        #[cfg(target_os = "linux")]
+        self.queue_vale_chat(&line);
         self.nearby_push(line);
         self.chat_unread += 1;
     }
@@ -5401,6 +5408,90 @@ impl World {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_vale_events(&mut self) -> Vec<serde_json::Value> {
+        self.vale_events.drain(..).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queue_vale_event(&mut self, event: serde_json::Value) {
+        const MAX_PENDING: usize = 256;
+        if self.vale_events.len() >= MAX_PENDING {
+            self.vale_events.pop_front();
+        }
+        self.vale_events.push_back(event);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queue_vale_im(&mut self, session: Uuid, from: Uuid, from_name: &str, message: &str, kind: &str) {
+        let now = SystemTime::now();
+        let ts = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        self.queue_vale_event(serde_json::json!({
+            "op":"im",
+            "session":session.to_string(),
+            "from":from.to_string(),
+            "from_name":from_name,
+            "message":message,
+            "kind":kind,
+            "direction":"inbound",
+            "agent":self.agent_id.to_string(),
+            "time":chrono::DateTime::<chrono::Utc>::from(now).to_rfc3339(),
+            "ts":ts
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queue_vale_chat(&mut self, line: &ChatLine) {
+        if line.origin != Origin::Live {
+            return;
+        }
+        let (chat_type, direction, source_kind) = match line.kind {
+            ChatKind::Local(chat_type) => (chat_type, "inbound", "avatar"),
+            ChatKind::Own(chat_type) => (chat_type, "outbound", "avatar"),
+            ChatKind::Object(chat_type) => (chat_type, "inbound", "object"),
+            ChatKind::ObjectIm => (ChatType::Other(0), "inbound", "object"),
+            _ => return,
+        };
+        if matches!(chat_type, ChatType::StartTyping | ChatType::StopTyping) {
+            return;
+        }
+        let kind = match line.kind {
+            ChatKind::Object(ChatType::Debug) => "debug",
+            ChatKind::Object(ChatType::OwnerSay) => "owner",
+            ChatKind::Object(ChatType::Other(9) | ChatType::Other(0)) | ChatKind::ObjectIm => "direct",
+            ChatKind::Object(_) => "owner",
+            _ => match chat_type {
+                ChatType::Whisper => "whisper",
+                ChatType::Normal => "normal",
+                ChatType::Shout => "shout",
+                ChatType::OwnerSay => "owner",
+                ChatType::Debug => "debug",
+                ChatType::Region => "region",
+                ChatType::Other(9) => "direct",
+                ChatType::StartTyping | ChatType::StopTyping => return,
+                ChatType::Other(_) => "normal",
+            },
+        };
+        let ts = line.time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        self.queue_vale_event(serde_json::json!({
+            "op":"chat",
+            "session":"nearby",
+            "from":line.from,
+            "from_id":line.source.to_string(),
+            "from_name":line.from,
+            "message":line.text,
+            "text":line.text,
+            "type":kind,
+            "kind":"nearby",
+            "source_kind":source_kind,
+            "direction":direction,
+            "channel":0,
+            "agent":self.agent_id.to_string(),
+            "time":chrono::DateTime::<chrono::Utc>::from(line.time).to_rfc3339(),
+            "ts":ts
+        }));
+    }
+
     fn on_im(&mut self, mut im: InstantMessage) {
         // a message to the whole region, before the rules of conversations
         // (region_messages.rs)
@@ -5497,10 +5588,14 @@ impl World {
             };
             let opened = !self.chat_log.conversations.known.contains(&im.from_agent_id);
             let (line_time, line_text) = (line.time, line.text.clone());
+            #[cfg(target_os = "linux")]
+            let vale_from = line.from.clone();
             self.conversation_push(im.from_agent_id, line, true);
             // the Chat Service's capture and activity, offline too
             // (processNewMessage, LL viewer 26.5)
             self.direct_incoming(im.from_agent_id, line_time, &line_text, &im.message, im.offline, im.timestamp);
+            #[cfg(target_os = "linux")]
+            self.queue_vale_im(im.from_agent_id, im.from_agent_id, &vale_from, &line_text, "p2p");
             // sessionAdded with has_offline_msg: the log marks it unread
             if im.offline && opened {
                 self.log_conversation(im.from_agent_id, true);

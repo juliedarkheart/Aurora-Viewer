@@ -131,6 +131,8 @@ mod ui_sound;
 mod uninstall;
 mod updater;
 mod url_scheme;
+#[cfg(target_os = "linux")]
+mod vale_bridge;
 mod voice;
 mod wearable_editor;
 mod weather;

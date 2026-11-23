@@ -849,6 +849,24 @@ mod tests {
     }
 
     #[test]
+    fn roster_name_lookup_is_exception_to_rlva_private_display_lookup() {
+        let id = Uuid::from_u128(7);
+        let mut names = AvatarNames::default();
+        names.process(id, named("Jane Doe", "jane.doe", "Jane", "Doe", false));
+        names.set_aliases(HashMap::from([(id, "Best friend".to_owned())]));
+        names.set_rlva_privacy(true, HashSet::new());
+
+        let hidden = names.get(&id).expect("cached anonymous name");
+        assert_ne!(hidden.display_name, "Jane Doe");
+        assert_ne!(hidden.legacy_first, "Jane");
+
+        let roster = names.get_in(NameScope::Roster, &id).expect("cached roster name");
+        assert_eq!(roster.display_name, "'Best friend'");
+        assert_eq!(roster.legacy_first, "Jane");
+        assert_eq!(roster.legacy_last, "Doe");
+    }
+
+    #[test]
     fn group_titles_show_on_the_tags_the_mode_names() {
         assert_eq!(GroupTitles::default(), GroupTitles::All);
         for (mode, own, other) in [

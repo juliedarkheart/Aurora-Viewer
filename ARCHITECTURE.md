@@ -3915,8 +3915,11 @@ widens for it before its frame and gives the width back, "Nickname and contact s
 `ui/people/friends.rs`, `groups.rs` (with a group's sheet), `sets.rs`, `recent.rs` and
 `blocked.rs` the other tabs of Aurora's look (the Contacts tab's rights, actions and dialogs,
 reused from `ui/contacts.rs`). Aurora's rich rows do not receive the Legacy table's presentation
-settings: search, pictures and rights are always available, names follow the global name
-preferences, and name colours use contact-set UI-name appearance and priority. The Legacy
+settings: search, pictures and rights are always available. People contact-management
+rows use `NameScope::Roster` so the `@shownames` exception preserves identity there, while Near You
+continues to use privacy-aware display lookup. Under `@showloc`, People projections mask
+same-region, range, seen/arrival and left-behind details, hide the minimap, and disable
+map/zoom actions. Name colours use contact-set UI-name appearance and priority. The Legacy
 table keeps its column/name options and optional list pictures/colouring in its own Options
 menu; its search is permanent too. `ui/people/rows.rs` holds what their rows share (faces, names, a right
 end that never covers anything, quick actions, Ctrl / Shift selection and the 0.5-second
@@ -3932,6 +3935,28 @@ the window, its tabs, and the simple Friends, Groups and Blocked lists of Firest
 redrawn windows (group profile, About Land, People).
 The "Invisible" status (right to see us online withdrawn from each friend, then given back to those who had it)
 is in `world/status.rs`.
+
+`snapshot/save.rs::ShareXUpload` is an optional snapshot destination: the local image is
+saved first, then a background worker invokes `~/.local/bin/shotshare-upload` (or the
+executable on `PATH`) with the ShareX/no-side-effects flags. Only HTTPS result links are
+accepted; helper failure leaves the local image intact.
+
+The Linux-only Vale bridge lives in `vale_bridge.rs`; `app.rs` handles requests on the
+viewer thread, while `world/mod.rs` and `world/groups.rs` feed a bounded queue with live
+nearby chat and accepted direct/group IMs. The bridge logs events to its reported NDJSON
+path. The viewer dispatcher handles status, friend/group/session/name/history reads,
+read/typing state, conference start, IM/reply and chat sends. The checked-in local plugin
+registers status, recent, nearby, inventory-search, say, IM, screenshot and away-state
+calls: status/recent/say/IM have a wired path, but nearby, inventory-search, screenshot
+and away-state are unsupported in Aurora. The status reply also omits the AFK/DND,
+region, position and nearby-count fields promised by the plugin description.
+
+The Z-axis chat path is `cmdline/mod.rs` → `app/chat_commands.rs` and uses the existing
+hover-height state/commit flow for `/zoffset_up [m]`, `/zoffset_down [m]`,
+`/zoffset_reset`, `/zoffset [m]` and the no-argument query. The two supplied gestures
+invoke the up/down commands; `crates/aurora-assets/tests/z_axis_gesture.rs` checks their
+exact command text.
+
 `ui/widgets/tracks.rs` holds the tracks: choices with an icon (and a
 short word) in one sunken bar, the chosen cell lit and sliding
 (`icon_track`; `segmented` is its plain-text form), clusters of square
