@@ -981,6 +981,7 @@ pub fn can_show_on_map(world: &World) -> bool {
 /// powers give it the OBJECT_YOU_OWNER flag: that flag is left out here.
 pub fn owns_rezzed(owner_id: Uuid, agent_id: Uuid) -> bool {
     !agent_id.is_nil() && owner_id == agent_id
+}
 
 /// An avatar's location is available to People actions only while
 /// `@showloc` permits it, and when the shared world-map lookup can locate it.
