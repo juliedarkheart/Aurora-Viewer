@@ -44,10 +44,10 @@ jobs:
           test -x "$exe"
           "$exe" --version
           for marker in \
-            'rlva-selftest: report copied' \
+            'AURORA_DEMO_RLVA' \
             'shotshare-upload' \
             '/zoffset' \
-            'Vale bridge ready on 127.0.0.1'; do
+            'no Vale bridge port available in 17944-17951'; do
             if ! strings -a "$exe" | grep -F -m 1 -- "$marker"; then
               echo "::error::Missing candidate feature marker: $marker"
               exit 1
