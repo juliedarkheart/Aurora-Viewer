@@ -530,6 +530,10 @@ impl App {
         match destination {
             Destination::Disk => self.photo_save_pixels((w, h), rgba, cutout),
             Destination::Email => self.photo_postcard((w, h), rgba, cutout),
+            Destination::ShareX => {
+                // The reel does not offer a ShareX destination. Keep this
+                // separate from a panorama's capture/save lifecycle.
+            }
             // (the inventory: above; the profile takes the uploaded item)
             Destination::Inventory | Destination::Profile => {}
         }

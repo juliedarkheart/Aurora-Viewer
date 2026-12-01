@@ -69,6 +69,8 @@ pub(super) enum Purpose {
     Preview,
     /// To a file; Some: the one chosen in "Save as".
     Save(Option<PathBuf>),
+    /// To the user's configured ShareX archive, after saving a local copy.
+    ShareX,
     /// Freeze frame: kept, shown, saved by "Take the photo".
     Hold,
     /// To the inventory, at the confirmed price.
@@ -221,6 +223,11 @@ pub(super) struct Snapshots {
     camera: Option<[f32; 7]>,
     camera_moved: Option<Instant>,
     saving: Option<save::Saving>,
+    /// The local file should be uploaded after its save completes.
+    sharex_after_save: bool,
+    sharex_upload: Option<save::ShareXUpload>,
+    sharex_url: Option<String>,
+    sharex_failed: bool,
     pub(super) message: Option<(String, bool)>,
     pub(super) last_saved: Option<PathBuf>,
     gallery: Vec<(PathBuf, Option<egui::TextureHandle>)>,
@@ -490,6 +497,10 @@ impl Default for Snapshots {
             camera: None,
             camera_moved: None,
             saving: None,
+            sharex_after_save: false,
+            sharex_upload: None,
+            sharex_url: None,
+            sharex_failed: false,
             message: None,
             last_saved: None,
             gallery: Vec::new(),
@@ -878,7 +889,8 @@ impl App {
                 self.photo_hold_pixels(job.size, job.pixels, job.cutout, side);
                 self.photo_shutter();
             }
-            Purpose::Save(path) => self.photo_save(job.size, job.pixels, path, job.cutout),
+            Purpose::Save(path) => self.photo_save(job.size, job.pixels, path, job.cutout, false),
+            Purpose::ShareX => self.photo_save(job.size, job.pixels, None, job.cutout, true),
             Purpose::Inventory(cost) => self.photo_encode(job.size, job.pixels, cost, job.cutout),
             Purpose::Profile => self.photo_post(job.size, job.pixels, job.cutout),
             Purpose::Postcard => self.photo_postcard(job.size, job.pixels, job.cutout),
@@ -924,7 +936,7 @@ impl App {
     /// photo of the reel saved again).
     pub(super) fn photo_save_pixels(&mut self, size: (u32, u32), rgba: Vec<u8>, cutout: bool) {
         if !self.photo_busy() {
-            self.photo_save(size, rgba, None, cutout);
+            self.photo_save(size, rgba, None, cutout, false);
         }
     }
 
@@ -932,7 +944,7 @@ impl App {
     pub(super) fn photo_size_for(&self, destination: Destination, window: (u32, u32)) -> (u32, u32) {
         let s = &self.settings.snapshot;
         match destination {
-            Destination::Disk => s.size(window),
+            Destination::Disk | Destination::ShareX => s.size(window),
             Destination::Inventory => inventory::capture_size(s.aspect, s.inventory_size, window),
             Destination::Profile => profile::capture_size(s.aspect, s.profile_size, window),
             Destination::Email => profile::capture_size(s.aspect, s.postcard_size, window),
@@ -1493,7 +1505,10 @@ impl App {
         self.send_sound_trigger(self.settings.audio.ui.uuid(UiSound::Snapshot));
     }
 
-    fn photo_save(&mut self, size: (u32, u32), rgba: Vec<u8>, chosen: Option<PathBuf>, cutout: bool) {
+    fn photo_save(&mut self, size: (u32, u32), rgba: Vec<u8>, chosen: Option<PathBuf>, cutout: bool, sharex: bool) {
+        self.snapshots.sharex_after_save = sharex;
+        self.snapshots.sharex_url = None;
+        self.snapshots.sharex_failed = false;
         let s = &self.settings.snapshot;
         // a cut-out photo is a PNG whatever the format chosen: the only
         // one of them with an alpha
@@ -1525,6 +1540,7 @@ impl App {
     pub(super) fn photo_busy(&self) -> bool {
         let s = &self.snapshots;
         s.saving.is_some()
+            || s.sharex_upload.is_some()
             || s.upload.is_some()
             || s.detail_wait.is_some()
             || s.job.as_ref().is_some_and(|j| !j.purpose.quiet())
@@ -1779,10 +1795,25 @@ impl App {
         }
         if let Some(held) = &self.snapshots.held {
             let (size, rgba, cutout) = ((held.width, held.height), held.rgba.clone(), held.cutout);
-            self.photo_save(size, rgba, chosen, cutout);
+            self.photo_save(size, rgba, chosen, cutout, false);
             return;
         }
         self.photo_job(Purpose::Save(chosen), renderer);
+    }
+
+    /// Save a local copy, then upload it through the configured ShareX helper.
+    fn photo_to_sharex(&mut self, renderer: &Renderer) {
+        if self.photo_busy() {
+            return;
+        }
+        self.snapshots.sharex_url = None;
+        self.snapshots.sharex_failed = false;
+        if let Some(held) = &self.snapshots.held {
+            let (size, rgba, cutout) = ((held.width, held.height), held.rgba.clone(), held.cutout);
+            self.photo_save(size, rgba, None, cutout, true);
+            return;
+        }
+        self.photo_job(Purpose::ShareX, renderer);
     }
 
     /// "Take a photo to disk" (Firestorm Ctrl+`): the settings of the photo
@@ -1866,6 +1897,7 @@ impl App {
         // the save on its worker
         if let Some(r) = s.saving.as_ref().and_then(|saving| saving.poll()) {
             s.saving = None;
+            let sharex_after_save = std::mem::take(&mut s.sharex_after_save);
             match r {
                 Ok(saved) => {
                     let name = saved.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1875,7 +1907,12 @@ impl App {
                         saved.bytes >> 10,
                         saved.millis
                     );
-                    s.message = Some((aurora_i18n::tr!("photo-saved", name = name.as_str()).to_owned(), false));
+                    if sharex_after_save {
+                        s.sharex_upload = Some(save::ShareXUpload::start(saved.path.clone()));
+                        s.message = Some((aurora_i18n::tr!("photo-sharex-uploading").to_owned(), false));
+                    } else {
+                        s.message = Some((aurora_i18n::tr!("photo-saved", name = name.as_str()).to_owned(), false));
+                    }
                     let (w, h, px) = saved.thumb;
                     let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
                     let tex = self.egui_ctx.load_texture("photo_thumb", image, egui::TextureOptions::LINEAR);
@@ -1904,6 +1941,22 @@ impl App {
                     let now = self.egui_ctx.input(|i| i.time);
                     s.vf.say(text.clone(), true, now);
                     s.message = Some((text, true));
+                }
+            }
+        }
+        if let Some(result) = s.sharex_upload.as_ref().and_then(|upload| upload.poll()) {
+            s.sharex_upload = None;
+            match result {
+                Ok(url) => {
+                    self.egui_ctx.copy_text(url.clone());
+                    s.sharex_url = Some(url);
+                    s.sharex_failed = false;
+                    s.message = Some((aurora_i18n::tr!("photo-sharex-uploaded").to_owned(), false));
+                }
+                Err(error) => {
+                    log::warn!("photo: ShareX upload failed: {error}");
+                    s.sharex_failed = true;
+                    s.message = Some((aurora_i18n::tr!("photo-sharex-failed", error = error.as_str()).to_owned(), true));
                 }
             }
         }
@@ -2042,6 +2095,7 @@ impl App {
                     // keep taking ordinary photos)
                     Destination::Disk if self.snapshots.ui.pano => self.capture_360_shutter(super::capture_360::Shutter::Disk(None)),
                     Destination::Disk => self.photo_take(renderer, None),
+                    Destination::ShareX => self.photo_to_sharex(renderer),
                     Destination::Inventory => self.photo_to_inventory(renderer),
                     Destination::Profile => self.photo_to_profile(renderer),
                     Destination::Email => self.photo_to_postcard(renderer),
@@ -2405,6 +2459,8 @@ LUT_3D_SIZE {n}
             ))
         } else if let Some(saving) = &s.saving {
             Some((0.5 + 0.5 * saving.fraction(), aurora_i18n::tr!("photo-saving").to_owned()))
+        } else if s.sharex_upload.is_some() {
+            Some((0.85, aurora_i18n::tr!("photo-sharex-uploading").to_owned()))
         } else if let Some(upload) = &s.upload {
             Some(match upload {
                 Upload::Encoding { .. } => (0.6, aurora_i18n::tr!("photo-encoding").to_owned()),
@@ -2536,6 +2592,7 @@ LUT_3D_SIZE {n}
             let message = self.snapshots.message.clone();
             let last_saved = self.snapshots.last_saved.clone();
             let gallery = self.snapshots.gallery.clone();
+            let sharex_url = self.snapshots.sharex_url.clone();
             // (lent to the light panel while the viewfinder draws)
             self.photo_env_lists(ctx);
             let env_ui = std::mem::take(&mut self.env_ui);
@@ -2547,6 +2604,12 @@ LUT_3D_SIZE {n}
                 busy,
                 message: message.as_ref(),
                 last_saved: last_saved.as_deref(),
+                sharex_url: if self.snapshots.ui.destination == Destination::ShareX {
+                    sharex_url.as_deref()
+                } else {
+                    None
+                },
+                sharex_failed: self.snapshots.ui.destination == Destination::ShareX && self.snapshots.sharex_failed,
                 gallery: &gallery,
                 // (the dock has the reel's stack)
                 reel: None,
@@ -2606,6 +2669,8 @@ LUT_3D_SIZE {n}
                 ))
             } else if let Some(saving) = &s.saving {
                 Some((0.5 + 0.5 * saving.fraction(), aurora_i18n::tr!("photo-saving").to_owned()))
+            } else if s.sharex_upload.is_some() {
+                Some((0.85, aurora_i18n::tr!("photo-sharex-uploading").to_owned()))
             } else if let Some(upload) = &s.upload {
                 Some(match upload {
                     Upload::Encoding { .. } => (0.6, aurora_i18n::tr!("photo-encoding").to_owned()),
@@ -2637,6 +2702,12 @@ LUT_3D_SIZE {n}
                 busy,
                 message: s.message.as_ref(),
                 last_saved: s.last_saved.as_deref(),
+                sharex_url: if state.destination == Destination::ShareX {
+                    s.sharex_url.as_deref()
+                } else {
+                    None
+                },
+                sharex_failed: state.destination == Destination::ShareX && s.sharex_failed,
                 gallery: &gallery,
                 reel: (!classic).then(|| s.reel.view(&[], &no_time)),
                 folder: self.settings.snapshot.folder(),

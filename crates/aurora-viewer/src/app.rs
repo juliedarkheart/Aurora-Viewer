@@ -630,6 +630,10 @@ pub struct App {
     bridge_runtime: crate::world::bridge::Bridge,
     /// The RLVa self-test (Dev Toolbox T1, development builds only).
     rlva_selftest: rlva_selftest::SelfTest,
+    #[cfg(target_os = "linux")]
+    vale_bridge: Option<crate::vale_bridge::Server>,
+    #[cfg(target_os = "linux")]
+    vale_bridge_retry_at: Option<Instant>,
     native_anchor: crate::movement::movelock::Controller,
     anchor_stands: crate::ao::anchor::StandCheck,
     /// Keep the verified standing set through an asynchronous stand-up reply.
@@ -2221,6 +2225,10 @@ impl App {
             },
             bridge_runtime: Default::default(),
             rlva_selftest: Default::default(),
+            #[cfg(target_os = "linux")]
+            vale_bridge: None,
+            #[cfg(target_os = "linux")]
+            vale_bridge_retry_at: None,
             native_anchor: Default::default(),
             anchor_stands: Default::default(),
             anchor_pose: None,
@@ -3743,6 +3751,347 @@ impl App {
     /// Director's playback or the full-frame photo view.
     fn windows_drawn(&self) -> bool {
         !(self.interface.ui_off || self.director_playing() || self.photo_full_frame())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_vale_bridge(&mut self) {
+        if !self.in_world() {
+            self.vale_bridge.take();
+            return;
+        }
+        if self.vale_bridge.is_none() && self.vale_bridge_retry_at.is_none_or(|at| Instant::now() >= at) {
+            match crate::vale_bridge::Server::start(self.net.runtime()) {
+                Ok(server) => {
+                    log::info!("Vale bridge ready on 127.0.0.1:{}", server.port());
+                    self.vale_bridge = Some(server);
+                    self.vale_bridge_retry_at = None;
+                }
+                Err(error) => {
+                    log::warn!("Vale bridge is unavailable: {error}");
+                    self.vale_bridge_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                }
+            }
+        }
+
+        let mut pending = Vec::new();
+        if let Some(server) = &mut self.vale_bridge {
+            while pending.len() < 8 {
+                let Some(request) = server.try_request() else {
+                    break;
+                };
+                pending.push(request);
+            }
+        }
+        for request in pending {
+            let response = self.handle_vale_request(&request.body);
+            request.respond(response);
+        }
+
+        let events = self.world.take_vale_events();
+        if let Some(server) = &self.vale_bridge {
+            for event in events {
+                server.publish(event);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn handle_vale_request(&mut self, request: &serde_json::Value) -> serde_json::Value {
+        use serde_json::{Value, json};
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("unknown");
+        let error = |reason: &str| json!({"op":op,"ok":false,"error":reason});
+        if op == "get_status" {
+            let agent = self.world.agent_id.to_string();
+            let name = self.world.login.as_ref().map_or_else(String::new, |login| {
+                crate::world::social::format_name(&login.first_name, &login.last_name)
+            });
+            let events_path = self
+                .vale_bridge
+                .as_ref()
+                .map(|server| server.events_path().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return json!({"op":op,"ok":true,"agent":agent,"id":agent,"agent_name":name,"name":name,"connected":self.in_world(),"events_path":events_path});
+        }
+        if !self.in_world() {
+            return error("not_connected");
+        }
+        match op {
+            "get_friends" => {
+                let friends: Vec<Value> = self
+                    .world
+                    .social
+                    .friends
+                    .iter()
+                    .map(|friend| {
+                        json!({
+                            "id": friend.id.to_string(),
+                            "name": self.world.social.name_of(&friend.id),
+                            "display_name": self.world.social.display_name_of(&friend.id),
+                            "online": friend.online
+                        })
+                    })
+                    .collect();
+                json!({"op":op,"ok":true,"agent":self.world.agent_id.to_string(),"friends":friends})
+            }
+            "get_groups" => {
+                let groups: Vec<Value> = self
+                    .world
+                    .groups
+                    .groups
+                    .iter()
+                    .map(|group| json!({"id":group.id.to_string(),"name":group.name,"active":group.id == self.world.groups.active}))
+                    .collect();
+                json!({"op":op,"ok":true,"agent":self.world.agent_id.to_string(),"groups":groups})
+            }
+            "get_sessions" => {
+                let mut typing = serde_json::Map::new();
+                let mut unread = serde_json::Map::new();
+                let sessions: Vec<Value> = self
+                    .world
+                    .social
+                    .ims
+                    .iter()
+                    .map(|session| {
+                        let id = session.other.to_string();
+                        let group = self.world.is_group_session(&session.other);
+                        let is_typing = !group && self.world.social.is_typing(&session.other);
+                        typing.insert(id.clone(), json!(is_typing));
+                        unread.insert(id.clone(), json!(session.unread));
+                        let last_time = session
+                            .lines
+                            .back()
+                            .map(|line| line.time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64())
+                            .unwrap_or(0.0);
+                        let mut row = json!({
+                            "session":id,
+                            "name":self.world.session_title(&session.other),
+                            "messages":session.lines.len(),
+                            "unread":session.unread,
+                            "group":group,
+                            "time":last_time
+                        });
+                        if !group {
+                            row["other"] = json!(id);
+                        }
+                        row
+                    })
+                    .collect();
+                json!({"op":op,"ok":true,"agent":self.world.agent_id.to_string(),"sessions":sessions,"typing":typing,"unread":unread})
+            }
+            "get_names" => {
+                let Some(ids) = request.get("ids").and_then(Value::as_array) else {
+                    return error("ids_required");
+                };
+                if ids.len() > 128 {
+                    return error("too_many_ids");
+                }
+                let mut names = Vec::with_capacity(ids.len());
+                for value in ids {
+                    let Some(raw) = value.as_str() else {
+                        continue;
+                    };
+                    let Ok(id) = uuid::Uuid::parse_str(raw) else {
+                        names.push(json!({"id":raw,"name":"","display_name":"","resolved":false}));
+                        continue;
+                    };
+                    self.world.social.want_name(id);
+                    let name = self.world.social.name_of(&id);
+                    let display_name = self.world.social.display_name_of(&id);
+                    let resolved = name != "…" || display_name != "…";
+                    names.push(json!({"id":id.to_string(),"name":name,"display_name":display_name,"resolved":resolved}));
+                }
+                json!({"op":op,"ok":true,"names":names})
+            }
+            "get_history" => {
+                let Some(raw_session) = request.get("session").and_then(Value::as_str) else {
+                    return error("session_required");
+                };
+                let Ok(session_id) = uuid::Uuid::parse_str(raw_session) else {
+                    return error("no_such_session");
+                };
+                let Some(session) = self.world.social.ims.iter().find(|session| session.other == session_id) else {
+                    return error("no_such_session");
+                };
+                let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(80).clamp(1, 200) as usize;
+                let group = self.world.is_group_session(&session_id);
+                let messages: Vec<Value> = session
+                    .lines
+                    .iter()
+                    .rev()
+                    .take(limit)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|line| {
+                        let outbound = line.kind.is_own();
+                        let timestamp = line.time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                        json!({
+                            "from":line.from,
+                            "from_id":if outbound { self.world.agent_id.to_string() } else { line.source.to_string() },
+                            "from_name":line.from,
+                            "message":line.text,
+                            "text":line.text,
+                            "time":chrono::DateTime::<chrono::Utc>::from(line.time).to_rfc3339(),
+                            "ts":timestamp,
+                            "kind":if group { "group" } else { "p2p" },
+                            "direction":if outbound { "outbound" } else { "inbound" },
+                            "session":session_id.to_string()
+                        })
+                    })
+                    .collect();
+                json!({"op":op,"ok":true,"session":session_id.to_string(),"messages":messages})
+            }
+            "mark_read" => {
+                let Some(raw_session) = request.get("session").and_then(Value::as_str) else {
+                    return error("session_required");
+                };
+                let Ok(session_id) = uuid::Uuid::parse_str(raw_session) else {
+                    return error("no_such_session");
+                };
+                let Some(session) = self.world.social.ims.iter_mut().find(|session| session.other == session_id) else {
+                    return error("no_such_session");
+                };
+                session.unread = 0;
+                json!({"op":op,"ok":true,"session":session_id.to_string()})
+            }
+            "set_typing" => {
+                let Some(raw_session) = request.get("session").and_then(Value::as_str) else {
+                    return error("session_required");
+                };
+                let Ok(to) = uuid::Uuid::parse_str(raw_session) else {
+                    return error("invalid_session");
+                };
+                if self.world.is_group_session(&to) {
+                    return error("not_implemented");
+                }
+                let typing = request.get("typing").and_then(Value::as_bool).unwrap_or(true);
+                self.send(NetCommand::SendImDialog {
+                    to,
+                    dialog: if typing {
+                        crate::world::IM_TYPING_START
+                    } else {
+                        crate::world::IM_TYPING_STOP
+                    },
+                    id: uuid::Uuid::from_u128(self.world.agent_id.as_u128() ^ to.as_u128()),
+                    message: "typing".to_owned(),
+                    bucket: Vec::new(),
+                });
+                json!({"op":op,"ok":true,"session":to.to_string(),"typing":typing})
+            }
+            "start_conference" => {
+                let Some(ids) = request.get("ids").and_then(Value::as_array) else {
+                    return error("ids_required");
+                };
+                if ids.is_empty() || ids.len() > 32 {
+                    return error("invalid_participants");
+                }
+                let mut participants = Vec::with_capacity(ids.len());
+                for value in ids {
+                    let Some(raw) = value.as_str() else {
+                        return error("invalid_participant");
+                    };
+                    let Ok(id) = uuid::Uuid::parse_str(raw) else {
+                        return error("invalid_participant");
+                    };
+                    if !participants.contains(&id) {
+                        participants.push(id);
+                    }
+                }
+                let before: HashSet<uuid::Uuid> = self.world.groups.sessions.keys().copied().collect();
+                self.world.start_text_conference(participants.clone());
+                let started = if participants.len() == 1 {
+                    self.world.social.has_session(&participants[0]).then_some(participants[0])
+                } else {
+                    self.world.groups.sessions.keys().find(|id| !before.contains(id)).copied()
+                };
+                let Some(session) = started else {
+                    return error("not_started");
+                };
+                if let Some(name) = request
+                    .get("name")
+                    .or_else(|| request.get("title"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    && let Some(info) = self.world.groups.sessions.get_mut(&session)
+                {
+                    info.name = name.chars().take(64).collect();
+                }
+                json!({"op":op,"ok":true,"session":session.to_string()})
+            }
+            "send_im" | "reply_im" => {
+                let Some(message) = request.get("message").and_then(Value::as_str) else {
+                    return error("message_required");
+                };
+                if message.trim().is_empty() {
+                    return error("message_required");
+                }
+                if message.len() > 4096 {
+                    return error("message_too_long");
+                }
+                if crate::vale_bridge::draft_requested(request) {
+                    return json!({"op":op,"ok":true,"draft":true,"message":message});
+                }
+                let target_key = if op == "send_im" { "to" } else { "session" };
+                let Some(raw_target) = request.get(target_key).and_then(Value::as_str) else {
+                    return error("target_required");
+                };
+                let Ok(target) = uuid::Uuid::parse_str(raw_target) else {
+                    return error("invalid_target");
+                };
+                let mut message = message.to_owned();
+                if self.settings.colon_emote {
+                    ui::chat::colon_emote(&mut message);
+                }
+                let message = ui::emoji::expand_shortcodes(&message);
+                if op == "reply_im" && self.world.is_group_session(&target) {
+                    self.world.send_session_im(target, &message);
+                } else {
+                    if op == "reply_im" && !self.world.social.has_session(&target) {
+                        return error("no_such_session");
+                    }
+                    if self.world.mutes.is_muted_id(&target) {
+                        return error("target_muted");
+                    }
+                    self.world.own_im(target, &message);
+                    self.send(NetCommand::SendIm { to: target, message });
+                }
+                json!({"op":op,"ok":true,"session":target.to_string()})
+            }
+            "say" => {
+                let Some(message) = request.get("message").and_then(Value::as_str) else {
+                    return error("message_required");
+                };
+                if message.trim().is_empty() {
+                    return error("message_required");
+                }
+                if message.len() > 4096 {
+                    return error("message_too_long");
+                }
+                let channel = request.get("channel").and_then(Value::as_i64).unwrap_or(0);
+                if channel != 0 {
+                    return error("non_public_channel_not_supported");
+                }
+                if crate::vale_bridge::draft_requested(request) {
+                    return json!({"op":op,"ok":true,"draft":true,"message":message,"channel":0});
+                }
+                let chat_type = match request.get("type").and_then(Value::as_str).unwrap_or("say") {
+                    "whisper" => aurora_net::ChatType::Whisper,
+                    "shout" => aurora_net::ChatType::Shout,
+                    _ => aurora_net::ChatType::Normal,
+                };
+                let message = ui::emoji::expand_shortcodes(message);
+                self.chat_ui.recent_emojis.note(&message);
+                self.send(NetCommand::Chat {
+                    message,
+                    channel: 0,
+                    chat_type,
+                });
+                json!({"op":op,"ok":true,"channel":0})
+            }
+            "tap_state" | "set_afk" | "set_dnd" => error("not_implemented"),
+            _ => error("not_implemented"),
+        }
     }
 
     /// Whether the build tools run this key press, as the key handler
@@ -11852,6 +12201,8 @@ impl App {
         }
         self.poll_inventory_offers();
         self.world.inventory.trash_origins.poll();
+        #[cfg(target_os = "linux")]
+        self.poll_vale_bridge();
         self.net_profile.events_left(self.net.events.len());
         let corrections = self.world.agent.take_corrections();
         if corrections.count > 0 {

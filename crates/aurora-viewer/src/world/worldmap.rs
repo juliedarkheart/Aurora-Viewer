@@ -174,13 +174,16 @@ impl super::World {
     }
 
     pub fn can_locate_avatar(&self, id: Uuid) -> bool {
-        self.avatar_map_position(id).is_some() || self.social.can_map_friend(id)
+        !self.rlva.has("showloc") && (self.avatar_map_position(id).is_some() || self.social.can_map_friend(id))
     }
 
     /// LLAvatarActions::showOnMap uses LLFloaterWorldMap::trackAvatar for
     /// remote friends. Extend the nearby radar's Teleport To through that
     /// same lookup when the friend explicitly grants us location rights.
     pub fn locate_avatar(&mut self, id: Uuid, teleport: bool) -> bool {
+        if self.rlva.has("showloc") {
+            return false;
+        }
         let can_map = self.social.can_map_friend(id);
         if can_map && !teleport {
             // LLAvatarActions::showOnMap (indra/newview/llavataractions.cpp)
@@ -241,10 +244,14 @@ impl super::World {
         *look_at += offset;
     }
 
-    /// Recheck rights/presence before sending a delayed lookup or teleport:
-    /// a menu may have been opened before the friend revoked permission.
+    /// Recheck rights/presence and RLVa privacy before sending a delayed lookup
+    /// or teleport: a menu may predate either change.
     pub fn take_map_commands(&mut self) -> Vec<NetCommand> {
-        let allowed = self.map.avatar.as_ref().is_none_or(|a| self.social.can_map_friend(a.id));
+        let allowed = self
+            .map
+            .avatar
+            .as_ref()
+            .is_none_or(|a| !self.rlva.has("showloc") && self.social.can_map_friend(a.id));
         if !allowed {
             self.map.clear_track();
         }
@@ -1293,6 +1300,32 @@ mod tests {
         w.social.friends.clear();
         assert!(!w.locate_avatar(id, true));
         assert!(w.take_map_commands().is_empty());
+    }
+
+    #[test]
+    fn showloc_blocks_avatar_map_actions_and_cancels_a_pending_lookup() {
+        let (mut w, id) = remote_friend();
+        assert!(w.locate_avatar(id, false));
+
+        w.rlva.configure(true);
+        assert!(w.rlva.receive(&aurora_net::ChatMessage {
+            from_name: "Privacy fixture".into(),
+            source_id: Uuid::from_u128(1),
+            owner_id: w.agent_id,
+            source_type: aurora_net::ChatSourceType::Object,
+            chat_type: aurora_net::ChatType::OwnerSay,
+            region: None,
+            position: glam::Vec3::ZERO,
+            message: "@showloc=n".into(),
+        }));
+        w.refresh_rlva_privacy();
+
+        assert!(!w.can_locate_avatar(id));
+        assert!(!w.locate_avatar(id, false));
+        let commands = w.take_map_commands();
+        assert!(!commands.iter().any(|c| matches!(c, NetCommand::FindAgent(found) if *found == id)));
+        assert!(!commands.iter().any(|c| matches!(c, NetCommand::TrackAgent(found) if *found == id)));
+        assert!(!commands.iter().any(|c| matches!(c, NetCommand::TeleportTo { .. })));
     }
 
     #[test]

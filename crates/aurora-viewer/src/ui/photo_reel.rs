@@ -372,6 +372,7 @@ fn send_button(d: Destination) -> (&'static str, &'static str) {
         Destination::Inventory => ("briefcase-filled", aurora_i18n::tr!("photo-reel-upload")),
         Destination::Profile => ("user-filled", aurora_i18n::tr!("photo-reel-apply")),
         Destination::Email => ("mail-filled", aurora_i18n::tr!("photo-reel-email")),
+        Destination::ShareX => ("send-filled", aurora_i18n::tr!("photo-destination-sharex")),
     }
 }
 

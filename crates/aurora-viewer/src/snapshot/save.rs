@@ -20,6 +20,7 @@
 use super::FileFormat;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -79,6 +80,77 @@ impl Saving {
             Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Err("save thread ended".into())),
         }
     }
+}
+
+/// A ShareX archive upload in progress. The local photo is already saved;
+/// this worker invokes the user's configured upload helper.
+pub struct ShareXUpload {
+    rx: crossbeam_channel::Receiver<Result<String, String>>,
+}
+
+impl ShareXUpload {
+    pub fn start(path: PathBuf) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let tx_on_spawn_error = tx.clone();
+        let spawned = std::thread::Builder::new().name("aurora-sharex-upload".into()).spawn(move || {
+            let _ = tx.send(run_sharex_upload(&path));
+        });
+        if spawned.is_err() {
+            let _ = tx_on_spawn_error.send(Err("could not start the ShareX upload worker".into()));
+        }
+        Self { rx }
+    }
+
+    pub fn poll(&self) -> Option<Result<String, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Err("ShareX upload worker ended".into())),
+        }
+    }
+}
+
+fn run_sharex_upload(path: &Path) -> Result<String, String> {
+    let output = Command::new(sharex_helper())
+        .arg("--sharex")
+        .arg("--no-side-effects")
+        .arg(path)
+        .output()
+        .map_err(|_| "shotshare-upload helper is unavailable".to_owned())?;
+    if !output.status.success() {
+        return Err("upload failed; check the ShareX helper configuration".into());
+    }
+    parse_sharex_url(&output.stdout)
+}
+
+fn sharex_helper() -> PathBuf {
+    if cfg!(target_os = "linux") {
+        if let Some(base) = directories::BaseDirs::new() {
+            let path = base.home_dir().join(".local/bin/shotshare-upload");
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    PathBuf::from("shotshare-upload")
+}
+
+fn parse_sharex_url(stdout: &[u8]) -> Result<String, String> {
+    let output = std::str::from_utf8(stdout).map_err(|_| "the archive link was invalid".to_owned())?;
+    let link = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| "no archive link was returned".to_owned())?;
+    if link.chars().any(char::is_control) {
+        return Err("the archive link was invalid".into());
+    }
+    let parsed = reqwest::Url::parse(link).map_err(|_| "the archive link was invalid".to_owned())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("the archive link was not a safe HTTPS URL".into());
+    }
+    Ok(parsed.to_string())
 }
 
 fn set(progress: &AtomicU32, f: f32) {
@@ -241,4 +313,22 @@ pub fn downscale(width: u32, height: u32, rgba: &[u8], max_side: u32) -> (u32, u
         }
     }
     (tw, th, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sharex_url;
+
+    #[test]
+    fn accepts_only_a_returned_https_archive_link() {
+        assert_eq!(
+            parse_sharex_url(b"https://archive.invalid/shots/a.png\n").unwrap(),
+            "https://archive.invalid/shots/a.png"
+        );
+        assert!(parse_sharex_url(b"http://archive.invalid/shots/a.png\n").is_err());
+        assert!(parse_sharex_url(b"https://user:secret@archive.invalid/shots/a.png\n").is_err());
+        assert!(parse_sharex_url(b"https://archive.invalid/shots/\tunsafe.png\n").is_err());
+        assert!(parse_sharex_url(b"\xff").is_err());
+        assert!(parse_sharex_url(b"upload failed\n").is_err());
+    }
 }

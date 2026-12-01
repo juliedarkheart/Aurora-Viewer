@@ -427,8 +427,9 @@ fn next_destination(d: Destination, pano: bool) -> Destination {
         // (a panorama goes to the disk or the inventory only)
         Destination::Inventory if pano => Destination::Disk,
         Destination::Inventory => Destination::Profile,
+        Destination::Profile => Destination::ShareX,
         // a postcard needs its e-mail, written in the panel
-        Destination::Profile | Destination::Email => Destination::Disk,
+        Destination::Email | Destination::ShareX => Destination::Disk,
     }
 }
 
@@ -453,7 +454,7 @@ fn next_size(s: &mut Settings, destination: Destination, pano: bool) {
         return;
     }
     match destination {
-        Destination::Disk => {
+        Destination::Disk | Destination::ShareX => {
             let all: Vec<Resolution> = Resolution::ALL.into_iter().filter(|r| *r != Resolution::Custom).collect();
             let i = all.iter().position(|r| *r == s.resolution).map_or(0, |i| i + 1);
             s.resolution = all[i % all.len()];
@@ -496,6 +497,7 @@ fn destination_label(d: Destination) -> &'static str {
         Destination::Inventory => aurora_i18n::tr!("photo-destination-inventory"),
         Destination::Profile => aurora_i18n::tr!("photo-destination-profile"),
         Destination::Email => aurora_i18n::tr!("photo-destination-email"),
+        Destination::ShareX => aurora_i18n::tr!("photo-destination-sharex"),
     }
 }
 
@@ -847,7 +849,7 @@ impl Viewfinder {
                             text_button(ui, p, FileFormat::Jpeg.label(), font.clone(), p.ink, "");
                             dot(ui, p);
                         }
-                        Destination::Disk => {
+                        Destination::Disk | Destination::ShareX => {
                             if text_button(ui, p, s.format.label(), font.clone(), p.ink, aurora_i18n::tr!("photo-vf-file-tip")).clicked() {
                                 let i = FileFormat::ALL.iter().position(|x| *x == s.format).unwrap_or(0);
                                 s.format = FileFormat::ALL[(i + 1) % FileFormat::ALL.len()];
@@ -868,7 +870,7 @@ impl Viewfinder {
                     // pixels in its tip; the window's or a typed size in pixels
                     let photo = if panel.pano { panel.pano_output(s) } else { f.photo };
                     let pixels = format!("{} × {}", photo.0, photo.1);
-                    let preset = (panel.destination == Destination::Disk && !panel.pano)
+                    let preset = (matches!(panel.destination, Destination::Disk | Destination::ShareX) && !panel.pano)
                         .then(|| s.resolution.short())
                         .flatten();
                     let clicked = match preset {
@@ -2396,7 +2398,7 @@ fn tiles(s: &Settings, panel: &SnapshotUi, f: &Frame) -> Vec<(&'static str, Stri
             let (w, h) = panel.pano_output(s);
             format!("{w} × {h}")
         }
-        Destination::Disk => match s.resolution {
+        Destination::Disk | Destination::ShareX => match s.resolution {
             Resolution::Window => aurora_i18n::tr!("photo-resolution-window").to_owned(),
             Resolution::Custom => aurora_i18n::tr!("photo-resolution-custom").to_owned(),
             r => r.short().unwrap_or("").to_owned(),

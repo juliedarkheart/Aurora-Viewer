@@ -290,8 +290,8 @@ pub enum Command {
     /// `bw kbps`: the maximum bandwidth, within the range of the
     /// Preferences (Firestorm's command stops at 3,000).
     Bandwidth(u32),
-    /// `/zoffset_up`, `/zoffset_down`, `/zoffset_reset`, `/zoffset [+-]z`:
-    /// our avatar's hover height (AvatarHoverOffsetZ).
+    /// `/zoffset_up`, `/zoffset_down`, `/zoffset_reset`, `/zoffset [+-]z`,
+    /// `/hover [+-]z`: our avatar's hover height (AvatarHoverOffsetZ).
     HoverHeight(Amount),
     /// `key2name uuid`: tell the avatar name once known.
     KeyToName(Uuid),
@@ -412,6 +412,16 @@ pub fn parse(text: &str, s: &ChatCommandSettings, mut roll: impl FnMut(u32) -> u
             }));
         }
         "/zoffset" => {
+            return Some(match i.word() {
+                Some(token) => Amount::parse(token).map_or(Command::Report(Vec::new()), Command::HoverHeight),
+                None => Command::Report(vec![hover_usage().into()]),
+            });
+        }
+        // Alchemy's name for the same height (`ALChatCommand::parseCommand`,
+        // indra/newview/alchatcommand.cpp, `COMMAND_HOVER_HEIGHT`): the
+        // hover-height gestures made in that viewer step it in chat, and a
+        // name this line did not know would be said as nearby chat instead.
+        "/hover" => {
             return Some(match i.word() {
                 Some(token) => Amount::parse(token).map_or(Command::Report(Vec::new()), Command::HoverHeight),
                 None => Command::Report(vec![hover_usage().into()]),
@@ -707,6 +717,14 @@ mod tests {
         assert_eq!(cmd("/zoffset -0.1"), amount(-0.1, true));
         assert_eq!(cmd("/zoffset high"), Some(Command::Report(Vec::new())));
         assert_eq!(cmd("/zoffset"), Some(Command::Report(vec![hover_usage().into()])));
+        // Alchemy's `/hover`, which the gestures made in that viewer step: a
+        // bare number sets the height there, as here, and it is consumed
+        // rather than said in nearby chat.
+        assert_eq!(cmd("/hover 0.05"), amount(0.05, false));
+        assert_eq!(cmd("/hover -0.35"), amount(-0.35, false));
+        assert_eq!(cmd("/hover +0.1"), amount(0.1, true));
+        assert_eq!(cmd("/hover high"), Some(Command::Report(Vec::new())));
+        assert_eq!(cmd("/hover"), Some(Command::Report(vec![hover_usage().into()])));
         // inside FSCmdLine, like every command of cmd_line_chat
         let off = ChatCommandSettings {
             enabled: false,
